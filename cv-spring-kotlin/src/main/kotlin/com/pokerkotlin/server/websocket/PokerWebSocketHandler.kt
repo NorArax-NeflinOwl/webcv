@@ -7,6 +7,7 @@ import com.pokerkotlin.server.dto.ActionRequest
 import com.pokerkotlin.server.dto.TableSnapshotDto
 import com.pokerkotlin.server.dto.toDomain
 import com.pokerkotlin.server.dto.toDto
+import com.pokerkotlin.server.config.PokerProperties
 import com.pokerkotlin.server.repository.TableRepository
 import com.pokerkotlin.server.session.PlayerSession
 import com.pokerkotlin.server.session.SessionRegistry
@@ -24,6 +25,7 @@ import org.springframework.web.socket.WebSocketSession
 import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator
 import org.springframework.web.socket.handler.TextWebSocketHandler
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * WebSocket handler for `/api/pokertable/{id}/ws?token=<sessionToken>`.
@@ -58,9 +60,15 @@ class PokerWebSocketHandler(
     private val tableRepository: TableRepository,
     private val sessionRegistry: SessionRegistry,
     private val objectMapper: ObjectMapper,
+    private val properties: PokerProperties,
 ) : TextWebSocketHandler() {
 
     private val log = LoggerFactory.getLogger(javaClass)
+
+    /** Open WebSockets in total, and per session token: the API is anonymous, so both are capped. */
+    private val totalConnections = AtomicInteger(0)
+
+    private val perToken = ConcurrentHashMap<String, AtomicInteger>()
 
     /** Per-connection coroutine scope used to collect engine events. */
     private val scopes = ConcurrentHashMap<String, CoroutineScope>()
@@ -77,6 +85,14 @@ class PokerWebSocketHandler(
     // 
 
     override fun afterConnectionEstablished(session: WebSocketSession) {
+        if (totalConnections.incrementAndGet() > properties.maxConnections) {
+            totalConnections.decrementAndGet()
+            log.warn("[WS] Total connection limit reached [max={}]", properties.maxConnections)
+            session.close(CloseStatus(1013, "Server busy, try again later"))
+            return
+        }
+        session.attributes[ATTR_COUNTED_TOTAL] = true
+
         if (queryToken(session) == null) {
             // The page's way: wait for {"type":"Auth","token":"…"} (see handleTextMessage).
             session.attributes[ATTR_AWAITING_AUTH] = true
@@ -96,6 +112,15 @@ class PokerWebSocketHandler(
     }
 
     private fun onAuthenticated(session: WebSocketSession, playerSession: PlayerSession, tableId: TableId) {
+        val perSession = perToken.computeIfAbsent(playerSession.token) { AtomicInteger(0) }
+        if (perSession.incrementAndGet() > properties.maxConnectionsPerSession) {
+            perSession.decrementAndGet()
+            log.warn("[WS] Per-session connection limit reached [tableId={}]", tableId.value)
+            session.close(CloseStatus(4001, "Too many connections for this session"))
+            return
+        }
+        session.attributes[ATTR_COUNTED_TOKEN] = playerSession.token
+
         val engine = tableRepository.get(tableId)
             ?: run {
                 log.warn("[WS] Table not found [tableId={}]", tableId.value)
@@ -134,6 +159,7 @@ class PokerWebSocketHandler(
     }
 
     override fun afterConnectionClosed(session: WebSocketSession, status: CloseStatus) {
+        releaseConnection(session)
         scopes.remove(session.id)?.cancel()
         safeSessions.remove(session.id)
         val ps = session.attributes[ATTR_PLAYER_SESSION] as? PlayerSession
@@ -178,7 +204,7 @@ class PokerWebSocketHandler(
         } catch (ex: Exception) {
             log.warn("[WS] Bad action payload [wsId={} payload={}]: {}",
                 session.id, message.payload, ex.message)
-            safeSession.sendMessage(TextMessage("""{"error":"Invalid action format"}"""))
+            safeSession.sendMessage(TextMessage(errorJson("Invalid action format")))
             return
         }
 
@@ -190,16 +216,17 @@ class PokerWebSocketHandler(
             // Invalid action parameters (e.g. raise amount exceeds chip stack)  send error to client,
             // do NOT close the session so the player can retry with a valid amount.
             log.warn("[WS] Invalid action args [playerId={}]: {}", playerSession.playerId.value, ex.message)
-            safeSession.sendMessage(TextMessage("""{"error":"${ex.message}"}"""))
+            safeSession.sendMessage(TextMessage(errorJson(ex.message)))
         } catch (ex: IllegalStateException) {
             // Action not allowed in current game state (e.g. not player's turn)  same treatment.
             log.warn("[WS] Illegal action [playerId={}]: {}", playerSession.playerId.value, ex.message)
-            safeSession.sendMessage(TextMessage("""{"error":"${ex.message}"}"""))
+            safeSession.sendMessage(TextMessage(errorJson(ex.message)))
         }
     }
 
     override fun handleTransportError(session: WebSocketSession, exception: Throwable) {
         log.error("[WS] Transport error [wsId={}]: {}", session.id, exception.message)
+        releaseConnection(session)
         scopes.remove(session.id)?.cancel()
         safeSessions.remove(session.id)
     }
@@ -265,9 +292,27 @@ class PokerWebSocketHandler(
         }
     }
 
+    /** Drops this connection from the total and per-token counts, once, whatever path closed it. */
+    private fun releaseConnection(session: WebSocketSession) {
+        if (session.attributes.remove(ATTR_COUNTED_TOTAL) == true) {
+            totalConnections.decrementAndGet()
+        }
+        (session.attributes.remove(ATTR_COUNTED_TOKEN) as? String)?.let { token ->
+            perToken.compute(token) { _, counter ->
+                if (counter != null && counter.decrementAndGet() > 0) counter else null
+            }
+        }
+    }
+
+    /** A client error as JSON, built by the mapper so the message cannot break out of the string. */
+    private fun errorJson(message: String?): String =
+        objectMapper.writeValueAsString(mapOf("error" to (message ?: "Invalid action")))
+
     private companion object {
         const val ATTR_PLAYER_SESSION = "playerSession"
         const val ATTR_AWAITING_AUTH = "awaitingAuth"
+        const val ATTR_COUNTED_TOTAL = "countedTotal"
+        const val ATTR_COUNTED_TOKEN = "countedToken"
         const val AUTH_TIMEOUT_MS = 10_000L
     }
 }

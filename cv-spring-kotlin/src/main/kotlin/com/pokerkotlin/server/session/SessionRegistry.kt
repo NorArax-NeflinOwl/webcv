@@ -63,4 +63,12 @@ class SessionRegistry {
             log.info("Session revoked [playerId={} tableId={}]", removed.playerId.value, removed.tableId.value)
         }
     }
+
+    /** Revokes every session of a table (e.g. when the table is swept because it went idle). */
+    fun revokeTable(tableId: TableId) {
+        val removed = sessions.entries.removeIf { it.value.tableId == tableId }
+        if (removed) {
+            log.info("Sessions revoked for table [tableId={}]", tableId.value)
+        }
+    }
 }

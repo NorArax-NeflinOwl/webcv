@@ -16,6 +16,8 @@ import com.pokerkotlin.core.model.Suit
 import com.pokerkotlin.core.model.TableId
 import com.pokerkotlin.core.strategy.BotStrategy
 import com.pokerkotlin.server.repository.TableRepository
+import com.pokerkotlin.server.config.PokerProperties
+import java.time.Clock
 import com.pokerkotlin.server.session.SessionRegistry
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
@@ -365,8 +367,8 @@ class PokerGameIntegrationTest {
 
     @Test
     fun `TableRepository stores and retrieves a GameEngine by TableId`() {
-        val repo    = TableRepository()
-        val tableId = repo.create(blindAmount = 10)
+        val repo    = TableRepository(PokerProperties(), Clock.systemUTC())
+        val tableId = repo.create(blindAmount = 10)!!
 
         assertNotNull(repo.get(tableId), "Newly created table must be retrievable")
         assertEquals(1, repo.count())
@@ -374,8 +376,8 @@ class PokerGameIntegrationTest {
 
     @Test
     fun `SessionRegistry issues a token and validates it against the correct table`() {
-        val repo     = TableRepository()
-        val tableId  = repo.create()
+        val repo     = TableRepository(PokerProperties(), Clock.systemUTC())
+        val tableId  = repo.create()!!
         val registry = SessionRegistry()
         val playerId = PlayerId("player-1")
 
@@ -389,9 +391,9 @@ class PokerGameIntegrationTest {
 
     @Test
     fun `SessionRegistry rejects a token used against a different table`() {
-        val repo      = TableRepository()
-        val tableId1  = repo.create()
-        val tableId2  = repo.create()
+        val repo      = TableRepository(PokerProperties(), Clock.systemUTC())
+        val tableId1  = repo.create()!!
+        val tableId2  = repo.create()!!
         val registry  = SessionRegistry()
         val token     = registry.create(PlayerId("p"), tableId1)
 
@@ -401,8 +403,8 @@ class PokerGameIntegrationTest {
 
     @Test
     fun `SessionRegistry revoke removes the session`() {
-        val repo     = TableRepository()
-        val tableId  = repo.create()
+        val repo     = TableRepository(PokerProperties(), Clock.systemUTC())
+        val tableId  = repo.create()!!
         val registry = SessionRegistry()
         val token    = registry.create(PlayerId("p"), tableId)
 

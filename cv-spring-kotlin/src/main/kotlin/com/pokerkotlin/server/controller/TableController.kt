@@ -72,6 +72,7 @@ class TableController(
         val blind = body?.blindAmount ?: 10
         PokerInput.checkBlind(blind)?.let { throw ResponseStatusException(HttpStatus.BAD_REQUEST, it) }
         val tableId = tableRepository.create(blindAmount = blind)
+            ?: throw ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "The server is at capacity, please try again later")
         val engine = tableRepository.getOrThrow(tableId)
 
         // Pre-seat two bots so the human only needs to join and start
